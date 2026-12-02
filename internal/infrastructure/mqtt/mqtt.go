@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"regexp"
@@ -60,12 +61,34 @@ type mqttClient struct {
 	stopOnce sync.Once
 }
 
-// waitToken waits for a paho token while observing ctx, so shutdown
-// never hangs on Connect/Publish against an unavailable broker.
-func waitToken(ctx context.Context, token paho.Token) error {
+const (
+	// connectTimeout and publishTimeout bound every wait on a paho token. Without them a token
+	// that never completes (e.g. while paho is auto-reconnecting) blocks the publish loop forever,
+	// every subscriber Handle() behind it blocks, and the mediator's per-message goroutines pile up
+	// until the pod is OOMKilled.
+	connectTimeout = 30 * time.Second
+	publishTimeout = 10 * time.Second
+
+	// subscriberInboxSize buffers messages between the mediator and the mqtt publish loop.
+	subscriberInboxSize = 1024
+)
+
+var (
+	errTokenTimeout = errors.New("timed out waiting for mqtt broker")
+	errReconnecting = errors.New("mqtt client is reconnecting")
+)
+
+// waitToken waits for a paho token while observing ctx and a timeout, so neither shutdown
+// nor the publish loop can hang on Connect/Publish against an unavailable broker.
+func waitToken(ctx context.Context, token paho.Token, timeout time.Duration) error {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
 	select {
 	case <-token.Done():
 		return token.Error()
+	case <-timer.C:
+		return errTokenTimeout
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -218,7 +241,13 @@ func (c *mqttClient) run(ctx context.Context) error {
 			return nil
 		}
 
-		if err := waitToken(ctx, c.pc.Connect()); err != nil {
+		// IsConnected is true while paho's AutoReconnect is in progress. Calling Connect()
+		// concurrently with the automatic reconnect can leave the token uncompleted forever.
+		if c.pc.IsConnected() {
+			return errReconnecting
+		}
+
+		if err := waitToken(ctx, c.pc.Connect(), connectTimeout); err != nil {
 			log.Error("connection error", "err", err.Error())
 			return err
 		}
@@ -259,7 +288,7 @@ func (c *mqttClient) run(ctx context.Context) error {
 
 			token := c.pc.Publish(m.TopicName(), 0, false, m.Body())
 
-			if err := waitToken(ctx, token); err != nil {
+			if err := waitToken(ctx, token, publishTimeout); err != nil {
 				if ctx.Err() != nil {
 					log.Warn("dropping message because client is shutting down...", "topic", m.TopicName())
 					continue
@@ -664,11 +693,12 @@ type mqttSubscriber struct {
 	topic   string
 	inbox   chan mediator.Message
 	handler func(mediator.Message)
+	dropped atomic.Uint64
 }
 
 func newSubscriber(topic string, handlerFunc func(mediator.Message)) *mqttSubscriber {
 	return &mqttSubscriber{
-		inbox: make(chan mediator.Message),
+		inbox: make(chan mediator.Message, subscriberInboxSize),
 
 		topic:   topic,
 		handler: handlerFunc,
@@ -694,15 +724,27 @@ func (s *mqttSubscriber) Mailbox() chan mediator.Message {
 	return s.inbox
 }
 
+// Handle never blocks: the mediator starts one goroutine per message and subscriber, so a
+// blocking Handle turns a slow or stalled broker into unbounded memory growth. When the inbox
+// is full the message is dropped (values are published with QoS 0 anyway).
 func (s *mqttSubscriber) Handle(m mediator.Message) bool {
-	if m.Type() == s.topic {
-		select {
-		case s.inbox <- m:
-			return true
-		case <-m.Context().Done():
-			return false
-		}
+	if m.Type() != s.topic {
+		return false
 	}
 
-	return false
+	if m.Context().Err() != nil { // the message was abandoned upstream
+		return false
+	}
+
+	select {
+	case s.inbox <- m:
+		return true
+	default:
+		dropped := s.dropped.Add(1)
+		if dropped == 1 || dropped%1000 == 0 {
+			logging.GetFromContext(m.Context()).Warn("mqtt subscriber inbox full, dropping message",
+				"topic", s.topic, "message_id", m.ID(), "dropped_total", dropped)
+		}
+		return false
+	}
 }
